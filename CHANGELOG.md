@@ -11,3 +11,4 @@
 - 代理工具 `ai_voice_preset`：`list` / `insert` / `status` / `cancel` / `selftest` / `agents` / `probe` / `capture` / `generate`。
 - 修复：注入的 user 消息补上 `role: 'user'`，注入过的会话之后可以继续正常对话（早期版本会让会话里所有真实回合失败）。
 - 修复：生成通道按预算给输出上限（short 4000 / standard 8000 / long 12000）并关闭思考，避免 `max-tokens` 截断。
+- 灵感来源：[xcm1145/dsh-ai-voice](https://github.com/xcm1145/dsh-ai-voice) 及其作者（B 站 https://space.bilibili.com/1789145286），本插件的 `llm/stream` 合成流做法来自它。

@@ -64,6 +64,15 @@ npm test        # node --test test/*.test.mjs，52 条
 | `prompts/generate-v1.md` | 生成模板（可改，版本号写进预设的 `generation.promptVersion`） |
 | `test/` | 纯函数与桩集成测试 |
 
+## 灵感来源
+
+本插件是从 [xcm1145/dsh-ai-voice](https://github.com/xcm1145/dsh-ai-voice) 长出来的：那个插件用「以 AI 口吻发言」证明了可以在 `llm/stream` 上合成一轮回复、同时让 agent loop 把它记成正常的 `assistant/message`。本插件的注入机制沿用这个做法，再扩成整段对话，并加了自动生成通道。
+
+- 原插件仓库：https://github.com/xcm1145/dsh-ai-voice
+- 作者 B 站主页：https://space.bilibili.com/1789145286
+
+谢谢作者把思路和实现都开源出来。
+
 ## License
 
 MIT
