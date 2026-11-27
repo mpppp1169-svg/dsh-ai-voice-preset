@@ -1,0 +1,56 @@
+{
+  "name": "dsh-ai-voice-preset",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Insert a prepared user/assistant transcript into the open DSH session as real history.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "store.js",
+    "parse.js",
+    "match.js",
+    "generate.js",
+    "prompts/generate-v1.md",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "preset",
+    "roleplay",
+    "transcript"
+  ],
+  "scripts": {
+    "test": "node --test test/logic.test.mjs test/integration.test.mjs test/generate.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

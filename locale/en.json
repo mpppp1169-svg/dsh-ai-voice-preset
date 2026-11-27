@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Prepared transcripts",
+    "description": "Import an ordered user/assistant transcript and insert it into the open session as real conversation history. Each pair runs a real turn; the assistant half is answered locally, so an import costs no tokens.",
+    "detail": "docs/DETAIL.md"
+  }
+}

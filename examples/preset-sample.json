@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "雨夜相遇（示例 2 对）",
+  "description": "closed 模式示例：两对日常对话，演完就停，话头留给用户。",
+  "origin": "manual",
+  "pairs": [
+    {
+      "user": "你今天怎么这么晚才回来。",
+      "assistant": "路上耽搁了一下，雨比想的要大。"
+    },
+    {
+      "user": "是不是又把伞落在店里了。",
+      "assistant": "嗯……鞋都湿了，先让我在门口站一会儿。"
+    }
+  ],
+  "handoffUser": null
+}
