@@ -106,6 +106,21 @@ test('classifyRequest: a runtime reminder between an injected pair still matches
   assert.equal(classifyRequest({ pairs: PAIRS, index: 1 }, messages).verdict, 'match')
 })
 
+test('classifyRequest: a past assistant message with a reasoning block still matches on its text', () => {
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: PAIRS[0].user }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: '（他大概等急了）先别慌，就说路上雨大。' },
+        { type: 'text', text: PAIRS[0].assistant },
+      ],
+    },
+    { role: 'user', content: [{ type: 'text', text: PAIRS[1].user }] },
+  ]
+  assert.equal(classifyRequest({ pairs: PAIRS, index: 1 }, messages).verdict, 'match')
+})
+
 test('classifyRequest: a user line that looks like runtime context is not filtered away', () => {
   // Exact suffix match runs before filtering, so a user-authored reminder-shaped
   // line still counts as the expected pair and cannot be dropped.
@@ -188,6 +203,40 @@ test('presetFromJson: bare pair array becomes a preset', () => {
   const { preset, warnings } = presetFromJson([{ user: 'a', assistant: 'b' }])
   assert.equal(preset.pairs.length, 1)
   assert.equal(warnings.length, 1)
+  assert.equal(preset.pairs[0].thinking, '')
+})
+
+test('validatePreset: thinking is optional, trimmed, typed and counted toward the total limit', () => {
+  const legacy = validatePreset({ name: 'x', pairs: [{ user: 'a', assistant: 'b' }] })
+  assert.deepEqual(legacy.pairs[0], { user: 'a', assistant: 'b', thinking: '' })
+  const withThinking = validatePreset({
+    name: 'x',
+    pairs: [
+      { user: 'a', assistant: 'b', thinking: '  他来了……先别抬头。  ' },
+      { user: 'c', assistant: 'd', thinking: null },
+    ],
+  })
+  assert.equal(withThinking.pairs[0].thinking, '他来了……先别抬头。')
+  assert.equal(withThinking.pairs[1].thinking, '')
+  assert.throws(
+    () => validatePreset({ name: 'x', pairs: [{ user: 'a', assistant: 'b', thinking: 1 }] }),
+    /thinking 必须是字符串/u,
+  )
+  assert.throws(
+    () => validatePreset({ name: 'x', pairs: [{ user: 'a', assistant: 'b', thinking: '心里话' }] }, { maxChars: 4 }),
+    /超过上限/u,
+  )
+  const summary = summarize(withThinking)
+  assert.equal(summary.thinkingCount, 1)
+  assert.equal(summary.charCount, 2 + 2 + [...withThinking.pairs[0].thinking].length)
+})
+
+test('presetFromJson: a preset object keeps thinking on import', () => {
+  const { preset } = presetFromJson({
+    name: 'x',
+    pairs: [{ user: 'a', assistant: 'b', thinking: '（犹豫了一下）还是说出口吧。' }],
+  })
+  assert.equal(preset.pairs[0].thinking, '（犹豫了一下）还是说出口吧。')
 })
 
 test('validatePreset: rejects empty sides, empty pairs and oversized presets', () => {

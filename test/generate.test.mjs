@@ -51,6 +51,20 @@ test('parseDraft: accepts a fenced JSON answer', () => {
   assert.equal(draft.pairs.length, 2)
 })
 
+test('parseDraft: keeps optional thinking, trims it and defaults it to an empty string', () => {
+  const draft = parseDraft(
+    JSON.stringify({ pairs: [{ user: '回来啦。', assistant: '嗯，路上淋了点雨。', thinking: '  （攥了攥伞柄）不能让他看见我发抖。 ' }] }),
+    { mode: 'closed' },
+  )
+  assert.equal(draft.pairs[0].thinking, '（攥了攥伞柄）不能让他看见我发抖。')
+  const legacy = parseDraft(JSON.stringify(GOOD), { mode: 'closed' })
+  assert.equal(legacy.pairs[0].thinking, '', 'a draft without thinking is still accepted')
+  assert.throws(
+    () => parseDraft(JSON.stringify({ pairs: [{ user: 'a', assistant: 'b', thinking: 1 }] }), { mode: 'closed' }),
+    /thinking 必须是字符串/u,
+  )
+})
+
 test('machineCheck: a closed draft that ends on a question fails', () => {
   const checks = machineCheck(
     { pairs: [...GOOD.pairs.slice(0, 1), { user: '伞呢。', assistant: '明天去拿好吗？' }], handoffUser: null },
@@ -106,6 +120,58 @@ test('machineCheck: forbidden terms and copied samples are reported', () => {
   assert.equal(checks.ok, false)
 })
 
+test('machineCheck: thinking is optional and does not inherit the spoken-line format errors', () => {
+  const without = machineCheck(GOOD, { mode: 'closed', budget: BUDGETS.short })
+  assert.ok(without.issues.some((issue) => issue.code === 'thinking-missing' && issue.severity === 'warn'))
+  assert.equal(without.ok, true, 'missing thinking is a warning, not a hard error')
+  assert.equal(without.thinkingPairs, 0)
+  assert.equal(without.thinkingChars, 0)
+
+  const withThinking = machineCheck(
+    {
+      pairs: [
+        { user: '回来啦。', assistant: '嗯，路上淋了点雨。', thinking: '（他等很久了吧）先把伞收好，装作只是顺路。' },
+        { user: '伞呢。', assistant: '忘在店里了，明天去拿。', thinking: '（糟了，又被发现了。）嗯……就这样说吧。' },
+      ],
+      handoffUser: null,
+    },
+    { mode: 'closed', budget: BUDGETS.short },
+  )
+  assert.equal(withThinking.ok, true)
+  assert.equal(withThinking.issues.some((issue) => issue.code === 'thinking-missing'), false)
+  assert.equal(withThinking.issues.some((issue) => issue.code === 'paren-narration'), false)
+  assert.equal(withThinking.thinkingPairs, 2)
+  assert.ok(withThinking.thinkingChars > 0)
+  assert.equal(
+    withThinking.totalChars,
+    GOOD.pairs.reduce((sum, pair) => sum + [...pair.user].length + [...pair.assistant].length, 0),
+    'the dialogue budget still excludes thinking',
+  )
+})
+
+test('machineCheck: overlong thinking warns, and forbidden or copied text in it is reported', () => {
+  const long = machineCheck(
+    {
+      pairs: [{ user: '回来啦。', assistant: '嗯。', thinking: '雨'.repeat(401) }],
+      handoffUser: null,
+    },
+    { mode: 'closed', budget: BUDGETS.short },
+  )
+  assert.ok(long.issues.some((issue) => issue.code === 'thinking-too-long' && issue.severity === 'warn'))
+  assert.equal(long.ok, true)
+
+  const checks = machineCheck(
+    {
+      pairs: [{ user: '回来啦。', assistant: '嗯。', thinking: '他要是再问感冒的事，我就说没事。' }],
+      handoffUser: null,
+    },
+    { mode: 'closed', budget: BUDGETS.short, forbidden: '感冒', samples: ['他要是再问感冒的事，我就说没事。'] },
+  )
+  const codes = checks.issues.map((issue) => issue.code)
+  assert.ok(codes.includes('forbidden-term'))
+  assert.ok(codes.includes('copied-sample'))
+})
+
 test('parseCard and compressCard: v2 JSON and markdown both reduce to facts and samples', () => {
   const json = JSON.stringify({
     spec: 'chara_card_v2',
@@ -144,6 +210,8 @@ test('buildPrompt: renders every placeholder it documents', async () => {
   assert.ok(prompt.includes('不要提工作'))
   assert.ok(prompt.includes('我先去洗澡了'))
   assert.ok(prompt.includes('closed'))
+  assert.ok(prompt.includes('thinking'), 'prompt v2 asks for a thinking block for every pair')
+  assert.ok(prompt.includes('每对必写 thinking'))
   assert.equal(/\{\{[A-Z_]+\}\}/.test(prompt), false, 'no unrendered placeholder remains')
 })
 
@@ -195,17 +263,20 @@ test('target: an unlisted explicit pair fails instead of switching silently', ()
 })
 
 test('check route: re-checks an edited draft without a model call', () => {
+  const withThinking = GOOD.pairs.map((pair) => ({ ...pair, thinking: '（想了一下）就这样回答。' }))
   const { draft, checks } = checkDraft({
     mode: 'closed',
     budget: 'short',
-    pairs: GOOD.pairs,
+    pairs: withThinking,
     handoffUser: null,
     goal: { forbidden: '' },
     voice: { samples: [] },
   })
   assert.equal(draft.pairs.length, GOOD.pairs.length)
+  assert.equal(draft.pairs[0].thinking, '（想了一下）就这样回答。')
   assert.equal(typeof checks.ok, 'boolean')
   assert.ok(Array.isArray(checks.issues))
+  assert.equal(checks.thinkingPairs, GOOD.pairs.length)
   assert.throws(() => checkDraft({ pairs: [] }), /pairs/u)
   assert.throws(() => checkDraft({ pairs: [{ user: 'a', assistant: '' }] }), /不能为空/u)
 })
@@ -218,9 +289,9 @@ test('check route: open mode without a hand-off is an error', () => {
 
 test('request: the output ceiling follows the budget', () => {
   const base = { provider: 'p', model: 'm', goal: { target: 't' }, card: '{"name":"x"}' }
-  assert.equal(readGenerationRequest({ ...base, budget: 'short' }).maxTokens, 4000)
-  assert.equal(readGenerationRequest({ ...base }).maxTokens, 8000)
-  assert.equal(readGenerationRequest({ ...base, budget: 'long' }).maxTokens, 12000)
+  assert.equal(readGenerationRequest({ ...base, budget: 'short' }).maxTokens, 6000)
+  assert.equal(readGenerationRequest({ ...base }).maxTokens, 11000)
+  assert.equal(readGenerationRequest({ ...base, budget: 'long' }).maxTokens, 16000)
   assert.equal(readGenerationRequest({ ...base, budget: 'long', maxTokens: 20000 }).maxTokens, 20000)
-  assert.equal(readGenerationRequest({ ...base, budget: 'nonsense' }).maxTokens, 8000)
+  assert.equal(readGenerationRequest({ ...base, budget: 'nonsense' }).maxTokens, 11000)
 })

@@ -42,11 +42,15 @@ window.__ModuleLoader__.load({
         removePair: 'Remove',
         user: 'User',
         assistant: 'Assistant',
+        thinking: 'Thinking (optional)',
+        thinkingHint: 'Optional. The assistant character\'s inner thoughts before speaking; left empty, this turn injects no reasoning block.',
+        charsWithThinking: 'chars (incl. thinking)',
+        thinkingCharsUnit: 'thinking chars',
         handoff: 'Hand-off user message (open mode only)',
         handoffHint: 'When filled, this single message is sent to the real model after the pairs; leave empty to stop on the last assistant line.',
         formatJson: 'JSON',
         formatText: 'Plain text',
-        importHint: 'JSON accepts a preset object or [{user, assistant}]. Plain text uses 用户:/助手: style prefixes; ambiguous lines are reported, never guessed.',
+        importHint: 'JSON accepts a preset object or [{user, assistant, thinking?}]; thinking is optional. Plain text uses 用户:/助手: style prefixes; ambiguous lines are reported, never guessed.',
         parse: 'Preview',
         warnings: 'Notes',
         previewTitle: 'Preview',
@@ -134,11 +138,15 @@ window.__ModuleLoader__.load({
         removePair: '删除',
         user: '用户',
         assistant: '助手',
+        thinking: '思考过程（可选）',
+        thinkingHint: '可选：助手说出台词前的角色内心活动；留空则这一轮不注入思考块。',
+        charsWithThinking: '字（含思考）',
+        thinkingCharsUnit: '思考字',
         handoff: '交棒的用户消息（仅 open 模式）',
         handoffHint: '填了就在前面对注入完后，把这条作为真实用户消息发给真模型；留空则停在最后一条助手发言。',
         formatJson: 'JSON',
         formatText: '纯文本',
-        importHint: 'JSON 可接受预设对象或 [{user, assistant}] 数组；纯文本用「用户:/助手:」这类前缀，有歧义的行会提示，不会静默猜。',
+        importHint: 'JSON 可接受预设对象或 [{user, assistant, thinking?}] 数组，thinking 可选；纯文本用「用户:/助手:」这类前缀，有歧义的行会提示，不会静默猜。',
         parse: '预览',
         warnings: '提示',
         previewTitle: '预览',
@@ -373,16 +381,20 @@ window.__ModuleLoader__.load({
       trigger: {
         display: 'inline-flex',
         alignItems: 'center',
-        gap: '6px',
+        justifyContent: 'center',
+        boxSizing: 'border-box',
+        flex: 'none',
+        width: '32px',
+        height: '32px',
         alignSelf: 'flex-start',
-        padding: '2px 8px',
+        padding: 0,
         border: '1px solid var(--dsw-alias-border-l1)',
-        borderRadius: '999px',
-        background: 'transparent',
-        color: 'var(--dsw-alias-label-secondary)',
+        borderRadius: '50%',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
         font: 'inherit',
-        fontSize: '12px',
-        lineHeight: '18px',
+        fontSize: '15px',
+        lineHeight: 1,
         cursor: 'pointer',
       },
       panel: {
@@ -480,6 +492,17 @@ window.__ModuleLoader__.load({
               }),
             ),
             h(
+              'div',
+              { style: { ...styles.field, gap: '4px' } },
+              h('span', { style: styles.label }, `${index + 1} · ${copy.thinking}`),
+              h('textarea', {
+                style: styles.textarea,
+                value: pair.thinking ?? '',
+                spellCheck: false,
+                onChange: (event) => update(index, 'thinking', event.target.value),
+              }),
+            ),
+            h(
               'button',
               {
                 type: 'button',
@@ -496,7 +519,7 @@ window.__ModuleLoader__.load({
           {
             type: 'button',
             style: { ...styles.button, alignSelf: 'flex-start' },
-            onClick: () => onChange([...pairs, { user: '', assistant: '' }]),
+            onClick: () => onChange([...pairs, { user: '', assistant: '', thinking: '' }]),
           },
           copy.addPair,
         ),
@@ -516,7 +539,7 @@ window.__ModuleLoader__.load({
         ? checks.issues.filter((issue) => issue.severity === 'error').length
         : 0
       const draftChars = (draft.pairs ?? []).reduce(
-        (sum, pair) => sum + charCountOf(pair.user) + charCountOf(pair.assistant),
+        (sum, pair) => sum + charCountOf(pair.user) + charCountOf(pair.assistant) + charCountOf(pair.thinking),
         0,
       )
 
@@ -551,6 +574,7 @@ window.__ModuleLoader__.load({
         const pairs = (draft.pairs ?? []).map((pair) => ({
           user: typeof pair.user === 'string' ? pair.user.trim() : '',
           assistant: typeof pair.assistant === 'string' ? pair.assistant.trim() : '',
+          thinking: typeof pair.thinking === 'string' ? pair.thinking.trim() : '',
         }))
         if (typeof draft.name !== 'string' || draft.name.trim().length === 0) {
           setError(copy.failed)
@@ -619,7 +643,7 @@ window.__ModuleLoader__.load({
               h(
                 'span',
                 { style: styles.metaLine },
-                `${(draft.pairs ?? []).length} ${copy.pairsUnit} · ${draftChars} ${copy.charsUnit} · ${copy.genChecks}: ${
+                `${(draft.pairs ?? []).length} ${copy.pairsUnit} · ${draftChars} ${copy.charsWithThinking} · ${copy.genChecks}: ${
                   checks !== null && checks.ok === false ? format(copy.genChecksFailed, { n: hardErrors }) : copy.genChecksOk
                 }`,
               ),
@@ -687,7 +711,7 @@ window.__ModuleLoader__.load({
           style: { ...styles.textarea, minHeight: '160px' },
           value: content,
           spellCheck: false,
-          placeholder: format === 'json' ? '[{"user": "…", "assistant": "…"}]' : '用户: …\n助手: …',
+          placeholder: format === 'json' ? '[{"user": "…", "assistant": "…", "thinking": "…"}]' : '用户: …\n助手: …',
           onChange: (event) => setContent(event.target.value),
         }),
         error.length > 0 ? h('div', { style: styles.error }, error) : null,
@@ -744,6 +768,7 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.label }, copy.genResultTitle),
           h('span', { style: styles.badge }, `${checks.pairCount ?? pairs.length} ${copy.pairsUnit}`),
           h('span', { style: styles.badge }, `${checks.totalChars ?? 0} ${copy.charsUnit}`),
+          h('span', { style: styles.badge }, `${checks.thinkingChars ?? 0} ${copy.thinkingCharsUnit}`),
           h('span', { style: styles.badge }, format(copy.genElapsed, { ms: result.elapsedMs ?? 0 })),
         ),
         pairs.map((pair, index) =>
@@ -752,6 +777,12 @@ window.__ModuleLoader__.load({
             { key: String(index), style: styles.pairBox },
             h('span', { style: styles.label }, `${index + 1} · ${copy.user}`),
             h('div', { style: styles.readonly }, typeof pair.user === 'string' ? pair.user : ''),
+            typeof pair.thinking === 'string' && pair.thinking.trim().length > 0
+              ? h('span', { style: styles.label }, `${index + 1} · ${copy.thinking}`)
+              : null,
+            typeof pair.thinking === 'string' && pair.thinking.trim().length > 0
+              ? h('div', { style: styles.readonly }, pair.thinking)
+              : null,
             h('span', { style: styles.label }, `${index + 1} · ${copy.assistant}`),
             h('div', { style: styles.readonly }, typeof pair.assistant === 'string' ? pair.assistant : ''),
           ),
@@ -1259,7 +1290,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               style: styles.primary,
               onClick: () =>
-                setView({ kind: 'edit', preset: { name: '', pairs: [{ user: '', assistant: '' }], handoffUser: '' } }),
+                 setView({ kind: 'edit', preset: { name: '', pairs: [{ user: '', assistant: '', thinking: '' }], handoffUser: '' } }),
             },
             copy.create,
           ),
@@ -1428,9 +1459,14 @@ window.__ModuleLoader__.load({
           { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
           h(
             'button',
-            { type: 'button', style: styles.trigger, onClick: () => setOpen(true), title: copy.sectionTitle },
-            h('span', { 'aria-hidden': true, style: { fontSize: '13px', lineHeight: '14px' } }, '⌘'),
-            h('span', null, copy.sectionTitle),
+            {
+              type: 'button',
+              style: styles.trigger,
+              onClick: () => setOpen(true),
+              title: copy.sectionTitle,
+              'aria-label': copy.sectionTitle,
+            },
+            h('span', { 'aria-hidden': true, style: { fontSize: '15px', lineHeight: 1 } }, '⌘'),
           ),
           error.length > 0 ? h('div', { style: styles.error }, error) : null,
         )

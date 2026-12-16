@@ -14,10 +14,10 @@ import { fileURLToPath } from 'node:url'
 import { PresetError, charCount, validatePreset } from './parse.js'
 
 /** Prompt template version stamped into generated presets. */
-export const PROMPT_VERSION = 1
+export const PROMPT_VERSION = 2
 
 /** Template paths, newest version first. */
-const TEMPLATE_URL = new URL('./prompts/generate-v1.md', import.meta.url)
+const TEMPLATE_URL = new URL('./prompts/generate-v2.md', import.meta.url)
 
 /** Budget presets; a caller may override any field. */
 export const BUDGETS = {
@@ -28,9 +28,9 @@ export const BUDGETS = {
 
 /** Default output ceiling per budget; the character budget alone does not fit in 6000 tokens. */
 export const DEFAULT_MAX_TOKENS = {
-  short: 4000,
-  standard: 8000,
-  long: 12000,
+  short: 6000,
+  standard: 11000,
+  long: 16000,
 }
 
 /** Upper bounds for one card field, so a huge card cannot eat the context. */
@@ -259,7 +259,7 @@ export function parseDraft(text, options) {
   if (extra.length > 0) throw new PresetError('invalid-json', `模型返回了多余字段：${extra.join(', ')}`)
   const pairs = parsed.pairs.map((pair, index) => {
     if (pair === null || typeof pair !== 'object') throw new PresetError('invalid-pair', `第 ${index + 1} 对不是对象`)
-    const extraKeys = Object.keys(pair).filter((key) => key !== 'user' && key !== 'assistant')
+    const extraKeys = Object.keys(pair).filter((key) => key !== 'user' && key !== 'assistant' && key !== 'thinking')
     if (extraKeys.length > 0) throw new PresetError('invalid-pair', `第 ${index + 1} 对有多余字段：${extraKeys.join(', ')}`)
     if (typeof pair.user !== 'string' || typeof pair.assistant !== 'string') {
       throw new PresetError('invalid-pair', `第 ${index + 1} 对缺 user 或 assistant 文本`)
@@ -267,7 +267,14 @@ export function parseDraft(text, options) {
     if (pair.user.trim().length === 0 || pair.assistant.trim().length === 0) {
       throw new PresetError('invalid-pair', `第 ${index + 1} 对有空白台词`)
     }
-    return { user: pair.user.trim(), assistant: pair.assistant.trim() }
+    let thinking = ''
+    if (pair.thinking !== undefined) {
+      if (typeof pair.thinking !== 'string') {
+        throw new PresetError('invalid-pair', `第 ${index + 1} 对的 thinking 必须是字符串`)
+      }
+      thinking = pair.thinking.trim()
+    }
+    return { user: pair.user.trim(), assistant: pair.assistant.trim(), thinking }
   })
   const handoffUser = options.mode === 'closed'
     ? null
@@ -295,7 +302,7 @@ const FORMAT_ISSUES = [
 /**
  * Machine checks for one draft. Returned issues are informational: only
  * `severity: 'error'` blocks saving the draft.
- * @param {{pairs: Array<{user: string, assistant: string}>, handoffUser: string | null}} draft
+ * @param {{pairs: Array<{user: string, assistant: string, thinking?: string}>, handoffUser: string | null}} draft
  * @param {{mode: 'closed' | 'open', budget: object, forbidden?: string, samples?: string[]}} options
  */
 export function machineCheck(draft, options) {
@@ -303,6 +310,20 @@ export function machineCheck(draft, options) {
   const { mode, budget, forbidden, samples } = options
   const pairs = Array.isArray(draft.pairs) ? draft.pairs : []
   const totalChars = pairs.reduce((sum, pair) => sum + charCount(pair.user) + charCount(pair.assistant), 0)
+  let thinkingChars = 0
+  let thinkingPairs = 0
+  pairs.forEach((pair, index) => {
+    const thinking = typeof pair.thinking === 'string' ? pair.thinking.trim() : ''
+    thinkingChars += charCount(thinking)
+    if (thinking.length === 0) {
+      issues.push({ code: 'thinking-missing', severity: 'warn', message: `第 ${index + 1} 对缺少 thinking（助手台词前的内心活动）`, pair: index + 1 })
+      return
+    }
+    thinkingPairs += 1
+    if (charCount(thinking) > 400) {
+      issues.push({ code: 'thinking-too-long', severity: 'warn', message: `第 ${index + 1} 对的 thinking 共 ${charCount(thinking)} 字，超过约 400 字上限`, pair: index + 1 })
+    }
+  })
 
   if (pairs.length < budget.pairsMin || pairs.length > budget.pairsMax) {
     issues.push({
@@ -347,7 +368,7 @@ export function machineCheck(draft, options) {
   const forbiddenTerms = splitClauses(forbidden)
   if (forbiddenTerms.length > 0) {
     pairs.forEach((pair, index) => {
-      const joined = `${pair.user}\n${pair.assistant}`
+      const joined = `${pair.user}\n${pair.assistant}\n${typeof pair.thinking === 'string' ? pair.thinking : ''}`
       for (const term of forbiddenTerms) {
         if (charCount(term) >= 2 && joined.includes(term)) {
           issues.push({ code: 'forbidden-term', severity: 'warn', message: `第 ${index + 1} 对出现禁区词「${term}」`, pair: index + 1 })
@@ -360,14 +381,15 @@ export function machineCheck(draft, options) {
     pairs.forEach((pair, index) => {
       for (const sample of samples) {
         const line = sample.trim()
-        if (charCount(line) >= 12 && (pair.assistant.includes(line) || pair.user.includes(line))) {
+        const thinking = typeof pair.thinking === 'string' ? pair.thinking : ''
+        if (charCount(line) >= 12 && (pair.assistant.includes(line) || pair.user.includes(line) || thinking.includes(line))) {
           issues.push({ code: 'copied-sample', severity: 'error', message: `第 ${index + 1} 对逐字复用了卡里的示例对话`, pair: index + 1 })
         }
       }
     })
   }
 
-  return { issues, totalChars, pairCount: pairs.length, ok: issues.every((issue) => issue.severity !== 'error') }
+  return { issues, totalChars, thinkingChars, thinkingPairs, pairCount: pairs.length, ok: issues.every((issue) => issue.severity !== 'error') }
 }
 
 /**
@@ -516,7 +538,7 @@ export function resolveGenerationTarget(request, providers, models, fallback) {
 /**
  * Validate a re-check body: the same draft plus the rules it must satisfy.
  * @param {unknown} body HTTP body of `POST /generate/check`.
- * @returns {{mode: 'closed'|'open', budget: object, pairs: {user: string, assistant: string}[], handoffUser: string|null, forbidden: string, samples: string[]}}
+ * @returns {{mode: 'closed'|'open', budget: object, pairs: {user: string, assistant: string, thinking: string}[], handoffUser: string|null, forbidden: string, samples: string[]}}
  */
 export function readCheckRequest(body) {
   if (body === null || typeof body !== 'object') throw new PresetError('invalid-request', '请求体必须是对象')
@@ -527,7 +549,8 @@ export function readCheckRequest(body) {
     const user = typeof pair.user === 'string' ? pair.user.trim() : ''
     const assistant = typeof pair.assistant === 'string' ? pair.assistant.trim() : ''
     if (user.length === 0 || assistant.length === 0) throw new PresetError('invalid-request', `第 ${index + 1} 对的 user/assistant 不能为空`)
-    return { user, assistant }
+    const thinking = typeof pair.thinking === 'string' ? pair.thinking.trim() : ''
+    return { user, assistant, thinking }
   })
   const handoff = typeof source.handoffUser === 'string' ? source.handoffUser.trim() : ''
   if (handoff.includes('\n')) throw new PresetError('invalid-handoff', 'handoffUser 只能是单行')
@@ -546,7 +569,7 @@ export function readCheckRequest(body) {
 /**
  * Run the deterministic machine check for an already generated draft.
  * @param {unknown} body HTTP body of `POST /generate/check`.
- * @returns {{draft: {pairs: {user: string, assistant: string}[], handoffUser: string|null}, checks: object}}
+ * @returns {{draft: {pairs: {user: string, assistant: string, thinking: string}[], handoffUser: string|null}, checks: object}}
  */
 export function checkDraft(body) {
   const request = readCheckRequest(body)

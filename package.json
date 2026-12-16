@@ -1,6 +1,6 @@
 {
   "name": "dsh-ai-voice-preset",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Insert a prepared user/assistant transcript into the open DSH session as real history.",
   "exports": {
@@ -17,6 +17,7 @@
     "match.js",
     "generate.js",
     "prompts/generate-v1.md",
+    "prompts/generate-v2.md",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

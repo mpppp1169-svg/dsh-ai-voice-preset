@@ -38,7 +38,11 @@ const name = 'ai-voice-preset'
 const inject = ['connection', 'agents', 'llm', 'tools']
 
 /** Build stamp: lets a verification run tell whether the Host reloaded. */
-const BUILD = '2026-11-26.1'
+const BUILD = '2026-12-16.2'
+
+/** Generation defaults to DeepSeek's official account route when it is available. */
+const PREFERRED_GENERATION_PROVIDER = 'deepseek-account'
+const PREFERRED_GENERATION_MODEL = 'deepseek-flash'
 
 /** Every route of this plugin lives under this prefix. */
 const BASE = '/api/local/dsh-ai-voice-preset'
@@ -51,9 +55,10 @@ const MAX_PRESET_CHARS = DEFAULT_MAX_CHARS
 
 /** System instruction for the generation channel. */
 const GENERATION_SYSTEM = [
-  '你只输出一个 JSON 对象，键是 pairs 与 handoffUser。',
+  '你只输出一个 JSON 对象，键是 pairs 与 handoffUser；每对是 user / assistant / thinking。',
   '不要输出解释、前后缀、代码围栏以外的任何文字。',
-  '台词内禁止括号、旁白、角色标签、标题、列表与 Markdown。',
+  'user 与 assistant 台词内禁止括号、旁白、角色标签、标题、列表与 Markdown。',
+  '每对都必须写 thinking：助手说出台词前的第一人称角色内心活动，不写任务分析，不出现「用户」「助手」「扮演」「AI」「系统」。',
 ].join('\n')
 
 /** Log one line; logging must never break a task. */
@@ -82,10 +87,17 @@ function failureResponse(error) {
 }
 
 /** The synthetic stream the loop commits as one assistant message. */
-async function* syntheticStream(text) {
-  yield { type: 'block-start', index: 0, blockType: 'text' }
-  yield { type: 'text-delta', index: 0, text }
-  yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+async function* syntheticStream(text, thinking = '') {
+  let textIndex = 0
+  if (typeof thinking === 'string' && thinking.trim().length > 0) {
+    yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+    yield { type: 'reasoning-delta', index: 0, text: thinking }
+    yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: thinking } }
+    textIndex = 1
+  }
+  yield { type: 'block-start', index: textIndex, blockType: 'text' }
+  yield { type: 'text-delta', index: textIndex, text }
+  yield { type: 'block-end', index: textIndex, block: { type: 'text', text } }
   yield { type: 'finish', reason: { kind: 'stop' } }
 }
 
@@ -401,7 +413,11 @@ function apply(ctx) {
       presetId: preset.id,
       presetName: preset.name,
       mode: preset.handoffUser === null || preset.handoffUser === undefined ? 'closed' : 'open',
-      pairs: preset.pairs.map((pair) => ({ user: pair.user, assistant: pair.assistant })),
+      pairs: preset.pairs.map((pair) => ({
+        user: pair.user,
+        assistant: pair.assistant,
+        thinking: typeof pair.thinking === 'string' ? pair.thinking : '',
+      })),
       handoffUser: typeof preset.handoffUser === 'string' ? preset.handoffUser : null,
       index: 0,
       state: 'running',
@@ -500,11 +516,25 @@ function apply(ctx) {
     }
   }
 
-  /** Resolve the provider/model one generation request would use, with the default selection as fallback. */
+  /**
+   * Default target for generation (not for ordinary chat). Prefer DeepSeek's
+   * official account route because the generator always asks for effort `off`,
+   * which that route supports; fall back to the agent default when unavailable.
+   */
+  async function generationDefaultSelection() {
+    const current = currentDefaultSelection()
+    if (listedProviderIds().length > 0 && !listedProviderIds().includes(PREFERRED_GENERATION_PROVIDER)) return current
+    const models = await listedModelIds(PREFERRED_GENERATION_PROVIDER)
+    if (models.length === 0) return current
+    const model = models.includes(PREFERRED_GENERATION_MODEL) ? PREFERRED_GENERATION_MODEL : models[0]
+    return { provider: PREFERRED_GENERATION_PROVIDER, model }
+  }
+
+  /** Resolve the provider/model one generation request would use; omitted halves use the generation default. */
   async function targetOf(body) {
     const provider = typeof body?.provider === 'string' ? body.provider.trim() : ''
     const model = typeof body?.model === 'string' ? body.model.trim() : ''
-    const fallback = currentDefaultSelection()
+    const fallback = await generationDefaultSelection()
     const providers = provider.length > 0 ? listedProviderIds() : []
     const models = provider.length > 0 ? await listedModelIds(provider) : model.length > 0 ? await listedModelIds(fallback?.provider ?? '') : []
     return resolveGenerationTarget({ provider, model }, providers, models, fallback)
@@ -597,7 +627,7 @@ function apply(ctx) {
 
   /** `GET /generate/target`: the default selection the panel shows before the user confirms it. */
   async function handleGenerateTarget() {
-    return json({ ok: true, target: currentDefaultSelection() })
+    return json({ ok: true, target: await generationDefaultSelection() })
   }
 
   /** `POST /generate/check`: deterministic re-check of an edited draft; never calls a model. */
@@ -708,11 +738,23 @@ function apply(ctx) {
     return result
   }
 
-  async function selfTest(presetId) {
+  /** Block kinds of one message, in stored order. */
+  function contentTypesOf(message) {
+    const content = message !== null && typeof message === 'object' && Array.isArray(/** @type {any} */ (message).content)
+      ? /** @type {any} */ (message).content
+      : []
+    return content.map((block) => (block !== null && typeof block === 'object' && typeof block.type === 'string' ? block.type : typeof block))
+  }
+
+  async function selfTest(presetId, target = {}) {
+    const overrideProvider = typeof target.provider === 'string' ? target.provider.trim() : ''
+    const overrideModel = typeof target.model === 'string' ? target.model.trim() : ''
     const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
     const selection =
       defaultModel !== undefined && typeof defaultModel.currentSelection === 'function' ? defaultModel.currentSelection() : undefined
-    if (selection === undefined || typeof selection.provider !== 'string' || typeof selection.model !== 'string') {
+    const provider = overrideProvider.length > 0 ? overrideProvider : selection?.provider
+    const model = overrideModel.length > 0 ? overrideModel : overrideProvider.length > 0 ? '' : selection?.model
+    if (typeof provider !== 'string' || typeof model !== 'string' || provider.length === 0 || model.length === 0) {
       return { ok: false, reason: 'no-model', error: '没有可用的默认模型选择，无法自检' }
     }
     let preset = presetId.length > 0 ? await store.get(presetId) : undefined
@@ -720,8 +762,16 @@ function apply(ctx) {
       preset = validatePreset({
         name: '自检预设',
         pairs: [
-          { user: '你今天怎么这么晚才回来。', assistant: '路上耽搁了一下，雨比想的要大。' },
-          { user: '是不是又把伞落在店里了。', assistant: '嗯……鞋都湿了，先让我在门口站一会儿。' },
+          {
+            user: '你今天怎么这么晚才回来。',
+            assistant: '路上耽搁了一下，雨比想的要大。',
+            thinking: '他大概等急了……先把伞收好，别让他看出我其实是绕路去买了那家关东煮。',
+          },
+          {
+            user: '是不是又把伞落在店里了。',
+            assistant: '嗯……鞋都湿了，先让我在门口站一会儿。',
+            thinking: '被他说中了。要是现在承认伞又丢了，肯定要被念一晚上……算了，先装可怜蒙混过去。',
+          },
         ],
       })
     }
@@ -736,7 +786,7 @@ function apply(ctx) {
     })
     let handle
     try {
-      handle = await ctx.agents.create({ sessionId, agentOptions: { provider: selection.provider, model: selection.model } })
+      handle = await ctx.agents.create({ sessionId, agentOptions: { provider, model } })
     } catch (error) {
       off()
       return { ok: false, reason: 'create-failed', error: String(error instanceof Error ? error.message : error) }
@@ -753,13 +803,19 @@ function apply(ctx) {
         await new Promise((resolve) => setTimeout(resolve, 200))
       }
       const task = tasks.get(sessionId)
+      const session = /** @type {any} */ (handle.agent)?.session
+      const readMessages = () =>
+        session !== undefined && typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
+      const importedMessages = readMessages()
       // Acceptance for HANDOFF §三: prove the session still holds a real turn after the import.
       const postTurn = task !== undefined && task.state === 'done' ? await realTurn(sessionId, /** @type {any} */ (handle.agent)) : null
       const providerRequests = providerWatch.get(sessionId) ?? []
-      const session = /** @type {any} */ (handle.agent)?.session
-      const messages = session !== undefined && typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
+      const messages = readMessages()
       return {
         ok: task !== undefined && task.state === 'done',
+        build: BUILD,
+        provider,
+        model,
         task: task === undefined ? null : publicTask(task),
         eventTypes: events.map((entry) => entry.type),
         turns: events.filter((entry) => entry.type === 'turn/start' && typeof entry.turn === 'number').map((entry) => entry.turn),
@@ -767,6 +823,18 @@ function apply(ctx) {
         messagesTail: messages.slice(-4).map((message) => ({
           role: typeof (/** @type {any} */ (message)?.role) === 'string' ? /** @type {any} */ (message).role : null,
           text: textOf(message).slice(0, 160),
+          contentTypes: contentTypesOf(message),
+        })),
+        assistantMessagesAfterImport: importedMessages
+          .filter((message) => /** @type {any} */ (message)?.role === 'assistant')
+          .map((message) => ({
+          role: typeof (/** @type {any} */ (message)?.role) === 'string' ? /** @type {any} */ (message).role : null,
+          text: textOf(message).slice(0, 160),
+          contentTypes: contentTypesOf(message),
+          blocks: (Array.isArray(/** @type {any} */ (message)?.content) ? /** @type {any} */ (message).content : []).map((block) => ({
+            type: block !== null && typeof block === 'object' && typeof block.type === 'string' ? block.type : typeof block,
+            text: block !== null && typeof block === 'object' && typeof block.text === 'string' ? block.text.slice(0, 160) : '',
+          })),
         })),
         expected: preset.pairs,
         postTurn,
@@ -838,6 +906,7 @@ function apply(ctx) {
       return {
         role: message !== null && typeof message === 'object' && typeof /** @type {any} */ (message).role === 'string' ? /** @type {any} */ (message).role : 'none',
         len: textOf(message).length,
+        contentTypes: contentTypesOf(message),
         provider: typeof source?.provider === 'string' ? source.provider : null,
         replay: source?.replayState !== undefined,
       }
@@ -1077,16 +1146,19 @@ function apply(ctx) {
       const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
       if (sessionId.length > 0) {
         const task = tasks.get(sessionId)
-        return { ok: true, task: task === undefined ? null : publicTask(task) }
+        return { ok: true, build: BUILD, task: task === undefined ? null : publicTask(task) }
       }
-      return { ok: true, tasks: [...tasks.values()].map(publicTask) }
+      return { ok: true, build: BUILD, tasks: [...tasks.values()].map(publicTask) }
     }
     if (action === 'cancel') {
       const outcome = cancelImport(typeof input.sessionId === 'string' ? input.sessionId.trim() : '')
       return { httpStatus: outcome.status, ...outcome.body }
     }
     if (action === 'selftest') {
-      return selfTest(typeof input.presetId === 'string' ? input.presetId.trim() : '')
+      return selfTest(typeof input.presetId === 'string' ? input.presetId.trim() : '', {
+        provider: typeof input.provider === 'string' ? input.provider : '',
+        model: typeof input.model === 'string' ? input.model : '',
+      })
     }
     if (action === 'agents') {
       return listAgents()
@@ -1175,8 +1247,8 @@ function apply(ctx) {
             presetId: { type: 'string', description: 'Preset id to insert.' },
             withHistory: { type: 'boolean', description: 'probe only: replay one synthetic assistant turn in the test request.' },
             systemLength: { type: 'integer', description: 'probe only: pad the system prompt to this many characters.' },
-            provider: { type: 'string', description: 'generate only: provider id; omit to use the default model selection.' },
-            model: { type: 'string', description: 'generate only: model id; omit to use the default model selection.' },
+            provider: { type: 'string', description: 'generate only: provider id; omit to use the default model selection. selftest accepts it with model to use a throwaway session on that route.' },
+            model: { type: 'string', description: 'generate only: model id; omit to use the default model selection. selftest accepts it with provider to use a throwaway session on that route.' },
             mode: { type: 'string', enum: ['closed', 'open'], description: 'generate only: preset mode.' },
             budget: { type: 'string', enum: ['short', 'standard', 'long'], description: 'generate only: draft size budget.' },
             card: { type: 'string', description: 'generate only: character card text (SillyTavern v2 JSON or a markdown card).' },
@@ -1256,7 +1328,7 @@ function apply(ctx) {
         }
         log(`intercept pair ${task.index + 1}/${task.pairs.length} for task ${task.taskId}`)
         task.intercepted = true
-        return syntheticStream(task.pairs[task.index].assistant)
+        return syntheticStream(task.pairs[task.index].assistant, task.pairs[task.index].thinking)
       }),
     'ai-voice-preset: stream replacement',
   )

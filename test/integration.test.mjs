@@ -215,6 +215,74 @@ test('two pairs: followup, synthetic stream, advance, done; zero own model calls
   assert.equal(llmCalls.length, 0, 'import turns never call a provider through the plugin')
 })
 
+test('thinking: each pair emits reasoning before text, and history with reasoning still matches the next pair', async () => {
+  const { routes, listeners, agents, llmCalls } = await mount()
+  const agent = makeAgent('s-think')
+  agents.set('s-think', agent)
+  const pairs = [
+    { user: '你回来了。', assistant: '嗯，外面雨很大。', thinking: '（他还在等我……先把伞收好，别让他看见我发抖。）' },
+    { user: '伞呢。', assistant: '忘在店里了，明天去拿。', thinking: '（糟了，又被发现了。先装可怜，别让他生气。）' },
+  ]
+  const presetId = await seedPreset(routes, pairs)
+  await call(routes, `${PREFIX}/task`, { method: 'POST', body: { sessionId: 's-think', presetId } })
+
+  const first = await collect(
+    listeners.get('llm/stream')[0](
+      { sessionId: 's-think', messages: [{ role: 'user', content: [{ type: 'text', text: pairs[0].user }] }] },
+      nextStream(),
+    ),
+  )
+  assert.deepEqual(
+    first.map((chunk) => chunk.type),
+    ['block-start', 'reasoning-delta', 'block-end', 'block-start', 'text-delta', 'block-end', 'finish'],
+  )
+  assert.equal(first[0].blockType, 'reasoning')
+  assert.equal(first[0].index, 0)
+  assert.equal(first[1].text, pairs[0].thinking)
+  assert.deepEqual(first[2].block, { type: 'reasoning', text: pairs[0].thinking })
+  assert.equal(first[3].blockType, 'text')
+  assert.equal(first[3].index, 1)
+  assert.equal(first[4].text, pairs[0].assistant)
+  assert.deepEqual(first[5].block, { type: 'text', text: pairs[0].assistant })
+  assert.equal(first.some((chunk) => chunk.replayState !== undefined), false, 'no native replay metadata is fabricated')
+
+  emit(listeners, 's-think', { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: pairs[0].user }] } })
+  emit(listeners, 's-think', { type: 'assistant/message', data: { turn: 1, step: 1 } })
+  emit(listeners, 's-think', { type: 'turn/end', data: { turn: 1, reason: { kind: 'complete' } } })
+  await tick()
+
+  const second = await collect(
+    listeners.get('llm/stream')[0](
+      {
+        sessionId: 's-think',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: pairs[0].user }] },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: pairs[0].thinking },
+              { type: 'text', text: pairs[0].assistant },
+            ],
+          },
+          { role: 'user', content: [{ type: 'text', text: pairs[1].user }] },
+        ],
+      },
+      nextStream(),
+    ),
+  )
+  assert.equal(second[1].type, 'reasoning-delta')
+  assert.equal(second[1].text, pairs[1].thinking, 'the task snapshot keeps thinking for later pairs')
+  assert.equal(second[4].text, pairs[1].assistant)
+
+  emit(listeners, 's-think', { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: pairs[1].user }] } })
+  emit(listeners, 's-think', { type: 'assistant/message', data: { turn: 2, step: 1 } })
+  emit(listeners, 's-think', { type: 'turn/end', data: { turn: 2, reason: { kind: 'complete' } } })
+  await tick()
+  const status = await call(routes, `${PREFIX}/task`, { query: { sessionId: 's-think' } })
+  assert.equal(status.body.task.state, 'done')
+  assert.equal(llmCalls.length, 0)
+})
+
 test('a request that does not match the expected prefix fails closed', async () => {
   const { routes, listeners, agents } = await mount()
   const agent = makeAgent('s-2')
@@ -391,6 +459,29 @@ test('import and export round-trip through the HTTP surface', async () => {
   const exported = await call(routes, `${PREFIX}/export`)
   assert.equal(exported.body.presets.length, 1)
   assert.equal(exported.body.presets[0].pairs[0].assistant, 'downstairs.')
+  assert.equal(exported.body.presets[0].pairs[0].thinking, '')
+})
+
+test('JSON import, save and export keep thinking', async () => {
+  const { routes } = await mount()
+  const thinking = '（他回来了……先把锅铲放下。）'
+  const preview = await call(routes, `${PREFIX}/import`, {
+    method: 'POST',
+    body: {
+      format: 'json',
+      content: JSON.stringify([{ user: '好香。', assistant: '就去洗个手，马上开饭。', thinking }]),
+    },
+  })
+  assert.equal(preview.status, 200)
+  assert.equal(preview.body.preview.pairs[0].thinking, thinking)
+  assert.equal(preview.body.preview.thinkingCount, 1)
+
+  const saved = await call(routes, `${PREFIX}/presets`, { method: 'POST', body: { preset: preview.body.preview } })
+  assert.equal(saved.body.ok, true)
+  const exported = await call(routes, `${PREFIX}/export`)
+  assert.equal(exported.body.presets.length, 1)
+  assert.equal(exported.body.presets[0].pairs[0].thinking, thinking)
+  assert.equal(exported.body.presets[0].pairs[0].assistant, '就去洗个手，马上开饭。')
 })
 
 test('a leftover turn/end before our turn starts does not fail the task', async () => {

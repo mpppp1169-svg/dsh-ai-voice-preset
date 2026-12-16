@@ -82,12 +82,23 @@ export function validatePreset(raw, options = {}) {
       throw new PresetError('invalid-pair', `第 ${index + 1} 对不是对象`)
     }
     const entry = /** @type {Record<string, unknown>} */ (pair)
+    let thinking = ''
+    if (entry.thinking !== undefined && entry.thinking !== null) {
+      if (typeof entry.thinking !== 'string') {
+        throw new PresetError('invalid-field', `第 ${index + 1} 对的 thinking 必须是字符串`)
+      }
+      thinking = entry.thinking.trim()
+    }
     return {
       user: requireText(entry.user, `第 ${index + 1} 对的 user`),
       assistant: requireText(entry.assistant, `第 ${index + 1} 对的 assistant`),
+      thinking,
     }
   })
-  const totalChars = pairs.reduce((sum, pair) => sum + charCount(pair.user) + charCount(pair.assistant), 0)
+  const totalChars = pairs.reduce(
+    (sum, pair) => sum + charCount(pair.user) + charCount(pair.assistant) + charCount(pair.thinking),
+    0,
+  )
   if (totalChars > maxChars) {
     throw new PresetError('too-long', `预设共 ${totalChars} 字，超过上限 ${maxChars} 字`)
   }
@@ -125,9 +136,12 @@ export function validatePreset(raw, options = {}) {
 /** Store summary fields a list row needs, without sending whole presets. */
 export function summarize(preset) {
   const totalChars = preset.pairs.reduce(
-    (sum, pair) => sum + charCount(pair.user) + charCount(pair.assistant),
+    (sum, pair) => sum + charCount(pair.user) + charCount(pair.assistant) + charCount(pair.thinking),
     0,
   )
+  const thinkingCount = preset.pairs.filter(
+    (pair) => typeof pair.thinking === 'string' && pair.thinking.trim().length > 0,
+  ).length
   return {
     id: preset.id,
     name: preset.name,
@@ -136,6 +150,7 @@ export function summarize(preset) {
     mode: preset.handoffUser === null || preset.handoffUser === undefined ? 'closed' : 'open',
     pairCount: preset.pairs.length,
     charCount: totalChars,
+    thinkingCount,
     firstUserLine: previewOf(preset.pairs[0]?.user ?? '', 30),
     firstAssistantLine: previewOf(preset.pairs[0]?.assistant ?? '', 30),
     updatedAt: preset.updatedAt ?? 0,
