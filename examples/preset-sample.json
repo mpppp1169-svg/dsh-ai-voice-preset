@@ -1,19 +1,52 @@
 {
-  "schemaVersion": 1,
-  "name": "雨夜相遇（示例 2 对）",
-  "description": "closed 模式示例：两对日常对话，演完就停，话头留给用户。",
+  "schemaVersion": 2,
+  "id": "rainy-night-meeting-v2-sample",
+  "name": "雨夜相遇（v2 示例 · 2 对）",
+  "description": "v2 示例：第一对有连续两段思考、后接一段带围栏的正文；第二对演示普通单段思考。closed 模式，演完即停，话头留给用户。",
   "origin": "manual",
+  "userVoice": "generic",
   "pairs": [
     {
       "user": "你今天怎么这么晚才回来。",
-      "assistant": "路上耽搁了一下，雨比想的要大。",
-      "thinking": "他大概等急了……伞还在手里，先把水甩掉，别让他看出我其实绕路去买了那家关东煮。"
+      "userImages": [],
+      "steps": [
+        {
+          "blocks": [
+            {
+              "type": "reasoning",
+              "text": "他大概等急了……先把伞上的水甩掉，别让他看出人家其实绕路去买了那家关东煮。"
+            },
+            {
+              "type": "reasoning",
+              "text": "袋子还温着，藏在外套里面，他应该没发现。"
+            },
+            {
+              "type": "text",
+              "text": "路上耽搁了一下，雨比想的要大。\n\n```text\n伞：还在手里\n外套：干的\n夜宵：已藏好\n```"
+            }
+          ]
+        }
+      ]
     },
     {
       "user": "是不是又把伞落在店里了。",
-      "assistant": "嗯……鞋都湿了，先让我在门口站一会儿。",
-      "thinking": "被他说中了。要是现在承认伞又丢了，肯定要被念一晚上……算了，先装可怜蒙混过去。"
+      "userImages": [],
+      "steps": [
+        {
+          "blocks": [
+            {
+              "type": "reasoning",
+              "text": "被他说中了。要是现在承认伞又丢了，肯定要被念一晚上……算了，先装可怜蒙混过去。"
+            },
+            {
+              "type": "text",
+              "text": "嗯……鞋都湿了，先让我在门口站一会儿。"
+            }
+          ]
+        }
+      ]
     }
   ],
-  "handoffUser": null
+  "handoffUser": null,
+  "generation": null
 }

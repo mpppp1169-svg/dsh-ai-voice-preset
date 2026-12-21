@@ -1,7 +1,8 @@
 /**
  * The generation channel for dsh-ai-voice-preset.
  *
- * Turns a character card plus a goal into a draft `{ pairs, handoffUser }`, and
+ * Turns a character card plus a goal into a canonical draft
+ * `{ pairs: [{ user, userImages, steps: [{ blocks }] }], handoffUser }`, and
  * machine-checks that draft before it can enter the store. The prompt is a
  * Markdown template next to this file so users can edit it without touching
  * code; its version is stamped into every generated preset.
@@ -14,10 +15,10 @@ import { fileURLToPath } from 'node:url'
 import { PresetError, charCount, validatePreset } from './parse.js'
 
 /** Prompt template version stamped into generated presets. */
-export const PROMPT_VERSION = 2
+export const PROMPT_VERSION = 3
 
-/** Template paths, newest version first. */
-const TEMPLATE_URL = new URL('./prompts/generate-v2.md', import.meta.url)
+/** Prompt template for v3; v1/v2 stay beside it so old presets remain auditable. */
+const TEMPLATE_URL = new URL('./prompts/generate-v3.md', import.meta.url)
 
 /** Budget presets; a caller may override any field. */
 export const BUDGETS = {
@@ -224,10 +225,16 @@ export async function buildPrompt(input) {
   })
 }
 
-/** Strip a fenced JSON block, if the model wrapped its answer in one. */
+/**
+ * Strip an outer fence only when the whole answer is wrapped in one. A raw
+ * JSON answer legitimately contains fenced code inside its text strings, so
+ * searching for the first fence pair would cut into the JSON itself.
+ */
 function unfence(text) {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
-  return (fenced === null ? text : fenced[1]).trim()
+  const trimmed = text.trim()
+  const opening = /^```(?:json)?[ \t]*\r?\n?/i.exec(trimmed)
+  if (opening === null || !trimmed.endsWith('```')) return trimmed
+  return trimmed.slice(opening[0].length, -3).trim()
 }
 
 /** Clause separators used for the forbidden list. */
@@ -237,8 +244,102 @@ function splitClauses(value) {
     : []
 }
 
+/** A plain JSON object, not null or an array. */
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Canonical block tags understood by the editor and store, even if generation only emits two. */
+const CANONICAL_BLOCK_TYPES = new Set(['reasoning', 'text', 'image', 'tool-call'])
+
 /**
- * Parse and validate the model answer into `{pairs, handoffUser}`.
+ * Normalize one legacy `{user, assistant, thinking?}` answer into the same
+ * canonical pair shape the v3 prompt asks for. Legacy fields keep their old
+ * trim behavior; a missing/blank thinking field adds no reasoning block.
+ */
+function canonicalFromLegacyResponse(pair, index) {
+  if (!isRecord(pair)) throw new PresetError('invalid-pair', `第 ${index + 1} 对不是对象`)
+  const extraKeys = Object.keys(pair).filter((key) => key !== 'user' && key !== 'assistant' && key !== 'thinking')
+  if (extraKeys.length > 0) throw new PresetError('invalid-pair', `第 ${index + 1} 对有多余字段：${extraKeys.join(', ')}`)
+  if (typeof pair.user !== 'string' || typeof pair.assistant !== 'string') {
+    throw new PresetError('invalid-pair', `第 ${index + 1} 对缺 user 或 assistant 文本`)
+  }
+  if (pair.user.trim().length === 0 || pair.assistant.trim().length === 0) {
+    throw new PresetError('invalid-pair', `第 ${index + 1} 对有空白台词`)
+  }
+  let thinking = ''
+  if (pair.thinking !== undefined) {
+    if (typeof pair.thinking !== 'string') {
+      throw new PresetError('invalid-pair', `第 ${index + 1} 对的 thinking 必须是字符串`)
+    }
+    thinking = pair.thinking.trim()
+  }
+  const blocks = []
+  if (thinking.length > 0) blocks.push({ type: 'reasoning', text: thinking })
+  blocks.push({ type: 'text', text: pair.assistant.trim() })
+  return { user: pair.user.trim(), userImages: [], steps: [{ blocks }] }
+}
+
+/**
+ * Normalize one v3 canonical response pair. The model may only emit
+ * `reasoning` and `text` blocks inside `steps[].blocks`; canonical text keeps
+ * its original whitespace. Missing reasoning stays legal (machineCheck warns),
+ * while a pair without any spoken text is not a complete turn.
+ */
+function canonicalFromV3Response(pair, index) {
+  const where = `第 ${index + 1} 对`
+  if (!isRecord(pair)) throw new PresetError('invalid-pair', `${where}不是对象`)
+  const extraKeys = Object.keys(pair).filter((key) => key !== 'user' && key !== 'steps' && key !== 'userImages')
+  if (extraKeys.length > 0) throw new PresetError('invalid-pair', `${where}有多余字段：${extraKeys.join(', ')}`)
+  if (typeof pair.user !== 'string') throw new PresetError('invalid-pair', `${where}的 user 必须是字符串`)
+  if (pair.user.trim().length === 0) throw new PresetError('invalid-pair', `${where}有空白台词`)
+  if (pair.userImages !== undefined) {
+    if (!Array.isArray(pair.userImages)) throw new PresetError('invalid-pair', `${where}的 userImages 必须是数组`)
+    if (pair.userImages.length > 0) throw new PresetError('invalid-pair', `${where}不能包含用户图片，生成草稿只产文本`)
+  }
+  if (!Array.isArray(pair.steps) || pair.steps.length === 0) throw new PresetError('invalid-pair', `${where}缺少 steps 数组`)
+  const steps = pair.steps.map((step, stepIndex) => {
+    const at = `${where}第 ${stepIndex + 1} 步`
+    if (!isRecord(step)) throw new PresetError('invalid-pair', `${at}不是对象`)
+    const extraStepKeys = Object.keys(step).filter((key) => key !== 'blocks')
+    if (extraStepKeys.length > 0) throw new PresetError('invalid-pair', `${at}有多余字段：${extraStepKeys.join(', ')}`)
+    if (!Array.isArray(step.blocks) || step.blocks.length === 0) throw new PresetError('invalid-pair', `${at}缺少 blocks 数组`)
+    const blocks = []
+    step.blocks.forEach((block, blockIndex) => {
+      const label = `${at}第 ${blockIndex + 1} 块`
+      if (!isRecord(block)) throw new PresetError('invalid-block', `${label}不是对象`)
+      if (block.type !== 'reasoning' && block.type !== 'text') {
+        if (typeof block.type === 'string' && CANONICAL_BLOCK_TYPES.has(block.type)) {
+          throw new PresetError('invalid-block', `${label}是 ${block.type}；生成草稿只输出 reasoning/text 文本块`)
+        }
+        throw new PresetError('invalid-block', `${label}的块类型未知：${String(block.type)}`)
+      }
+      const extraBlockKeys = Object.keys(block).filter((key) => key !== 'type' && key !== 'text')
+      if (extraBlockKeys.length > 0) throw new PresetError('invalid-block', `${label}有多余字段：${extraBlockKeys.join(', ')}`)
+      if (typeof block.text !== 'string') throw new PresetError('invalid-block', `${label}的 ${block.type} 缺少字符串 text`)
+      if (block.type === 'text') {
+        if (block.text.trim().length === 0) throw new PresetError('invalid-pair', `${label}有空白台词`)
+        blocks.push({ type: 'text', text: block.text })
+      } else if (block.text.trim().length > 0) {
+        blocks.push({ type: 'reasoning', text: block.text })
+      }
+    })
+    return { blocks }
+  }).filter((step) => step.blocks.length > 0)
+  if (steps.length === 0 || !steps.some((step) => step.blocks.some((block) => block.type === 'text'))) {
+    throw new PresetError('invalid-pair', `${where}缺 assistant 正文 text 块`)
+  }
+  if (steps.at(-1).blocks.at(-1).type !== 'text') {
+    throw new PresetError('invalid-pair', `${where}最后一个块必须是 text 块`)
+  }
+  return { user: pair.user, userImages: [], steps }
+}
+
+/**
+ * Parse and validate the model answer into canonical
+ * `{ pairs: [{ user, userImages, steps: [{ blocks }] }], handoffUser }`.
+ * v3 canonical answers and old `{user, assistant, thinking}` answers both
+ * normalize here; unknown keys and unknown block types are rejected.
  * @param {string} text raw model output.
  * @param {{mode: 'closed' | 'open'}} options closing mode.
  */
@@ -257,34 +358,21 @@ export function parseDraft(text, options) {
   }
   const extra = Object.keys(parsed).filter((key) => key !== 'pairs' && key !== 'handoffUser')
   if (extra.length > 0) throw new PresetError('invalid-json', `模型返回了多余字段：${extra.join(', ')}`)
-  const pairs = parsed.pairs.map((pair, index) => {
-    if (pair === null || typeof pair !== 'object') throw new PresetError('invalid-pair', `第 ${index + 1} 对不是对象`)
-    const extraKeys = Object.keys(pair).filter((key) => key !== 'user' && key !== 'assistant' && key !== 'thinking')
-    if (extraKeys.length > 0) throw new PresetError('invalid-pair', `第 ${index + 1} 对有多余字段：${extraKeys.join(', ')}`)
-    if (typeof pair.user !== 'string' || typeof pair.assistant !== 'string') {
-      throw new PresetError('invalid-pair', `第 ${index + 1} 对缺 user 或 assistant 文本`)
-    }
-    if (pair.user.trim().length === 0 || pair.assistant.trim().length === 0) {
-      throw new PresetError('invalid-pair', `第 ${index + 1} 对有空白台词`)
-    }
-    let thinking = ''
-    if (pair.thinking !== undefined) {
-      if (typeof pair.thinking !== 'string') {
-        throw new PresetError('invalid-pair', `第 ${index + 1} 对的 thinking 必须是字符串`)
-      }
-      thinking = pair.thinking.trim()
-    }
-    return { user: pair.user.trim(), assistant: pair.assistant.trim(), thinking }
-  })
-  const handoffUser = options.mode === 'closed'
+  const pairs = parsed.pairs.map((pair, index) => (
+    isRecord(pair) && Object.hasOwn(pair, 'steps')
+      ? canonicalFromV3Response(pair, index)
+      : canonicalFromLegacyResponse(pair, index)
+  ))
+  const mode = options?.mode
+  const handoffUser = mode === 'closed'
     ? null
     : typeof parsed.handoffUser === 'string' && parsed.handoffUser.trim().length > 0
       ? parsed.handoffUser.trim()
       : null
-  if (options.mode === 'open' && handoffUser === null) {
+  if (mode === 'open' && handoffUser === null) {
     throw new PresetError('invalid-handoff', 'open 模式必须给出 handoffUser')
   }
-  if (options.mode === 'closed' && parsed.handoffUser !== null && parsed.handoffUser !== undefined) {
+  if (mode === 'closed' && parsed.handoffUser !== null && parsed.handoffUser !== undefined) {
     throw new PresetError('invalid-handoff', 'closed 模式的 handoffUser 必须是 null')
   }
   return { pairs, handoffUser }
@@ -300,29 +388,102 @@ const FORMAT_ISSUES = [
 ]
 
 /**
- * Machine checks for one draft. Returned issues are informational: only
- * `severity: 'error'` blocks saving the draft.
- * @param {{pairs: Array<{user: string, assistant: string, thinking?: string}>, handoffUser: string | null}} draft
+ * Blank out fenced code regions (backticks or tildes, up to three leading
+ * spaces) while keeping the prose around them. Spoken-format and closing
+ * checks run on the result, so Markdown inside a quoted code block never
+ * masquerades as narration. An unclosed fence hides everything to the end.
+ */
+function maskFencedCode(text) {
+  const lines = text.split(/\r?\n/)
+  const visible = []
+  let fence = null
+  for (const line of lines) {
+    if (fence === null) {
+      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+      if (opening !== null) {
+        fence = { char: opening[1][0], length: opening[1].length }
+        visible.push('')
+        continue
+      }
+      visible.push(line)
+      continue
+    }
+    const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+    if (closing !== null && closing[1][0] === fence.char && closing[1].length >= fence.length) fence = null
+    visible.push('')
+  }
+  return visible.join('\n')
+}
+
+/**
+ * Read either canonical or legacy draft pairs without mutating them. The
+ * assistant's spoken text is every canonical `text` block (legacy: its single
+ * `assistant` line); reasoning is kept apart and tool-call/image records are
+ * never part of the台词 views.
+ */
+function checkView(pair) {
+  const canonical = isRecord(pair) && Array.isArray(pair.steps)
+  const user = typeof pair?.user === 'string' ? pair.user : ''
+  if (canonical) {
+    const texts = []
+    const reasonings = []
+    for (const step of pair.steps) {
+      if (!isRecord(step) || !Array.isArray(step.blocks)) continue
+      for (const block of step.blocks) {
+        if (!isRecord(block)) continue
+        if (block.type === 'text') texts.push(typeof block.text === 'string' ? block.text : '')
+        if (block.type === 'reasoning') reasonings.push(typeof block.text === 'string' ? block.text : '')
+      }
+    }
+    return { canonical, user, texts, reasonings }
+  }
+  const texts = [typeof pair?.assistant === 'string' ? pair.assistant : '']
+  const reasonings = []
+  if (typeof pair?.thinking === 'string') {
+    const thinking = pair.thinking.trim()
+    if (thinking.length > 0) reasonings.push(thinking)
+  }
+  return { canonical, user, texts, reasonings }
+}
+
+/**
+ * Machine checks for one canonical or legacy draft. Returned issues are
+ * informational: only `severity: 'error'` blocks saving the draft. Budgets
+ * keep the v2 meaning — totalChars counts user plus spoken assistant text
+ * (every canonical text block), reasoning is reported separately via
+ * thinkingChars/thinkingPairs, and missing/short reasoning is only a warning.
+ * @param {{pairs: Array<object>, handoffUser: string | null}} draft
  * @param {{mode: 'closed' | 'open', budget: object, forbidden?: string, samples?: string[]}} options
  */
 export function machineCheck(draft, options) {
   const issues = []
   const { mode, budget, forbidden, samples } = options
   const pairs = Array.isArray(draft.pairs) ? draft.pairs : []
-  const totalChars = pairs.reduce((sum, pair) => sum + charCount(pair.user) + charCount(pair.assistant), 0)
+  const views = pairs.map(checkView)
+  const totalChars = views.reduce(
+    (sum, view) => sum + charCount(view.user) + view.texts.reduce((tight, text) => tight + charCount(text), 0),
+    0,
+  )
   let thinkingChars = 0
   let thinkingPairs = 0
-  pairs.forEach((pair, index) => {
-    const thinking = typeof pair.thinking === 'string' ? pair.thinking.trim() : ''
-    thinkingChars += charCount(thinking)
-    if (thinking.length === 0) {
-      issues.push({ code: 'thinking-missing', severity: 'warn', message: `第 ${index + 1} 对缺少 thinking（助手台词前的内心活动）`, pair: index + 1 })
+  views.forEach((view, index) => {
+    if (view.reasonings.length === 0) {
+      issues.push({ code: 'thinking-missing', severity: 'warn', message: `第 ${index + 1} 对缺少 thinking（助手正文前的内心活动）`, pair: index + 1 })
       return
     }
-    thinkingPairs += 1
-    if (charCount(thinking) > 400) {
-      issues.push({ code: 'thinking-too-long', severity: 'warn', message: `第 ${index + 1} 对的 thinking 共 ${charCount(thinking)} 字，超过约 400 字上限`, pair: index + 1 })
-    }
+    let hasContent = false
+    view.reasonings.forEach((text, blockIndex) => {
+      thinkingChars += charCount(text)
+      if (text.trim().length === 0) {
+        issues.push({ code: 'thinking-missing', severity: 'warn', message: `第 ${index + 1} 对第 ${blockIndex + 1} 段 reasoning 是空白`, pair: index + 1 })
+        return
+      }
+      hasContent = true
+      if (charCount(text) > 400) {
+        issues.push({ code: 'thinking-too-long', severity: 'warn', message: `第 ${index + 1} 对第 ${blockIndex + 1} 段 reasoning 共 ${charCount(text)} 字，超过约 400 字上限`, pair: index + 1 })
+      }
+    })
+    if (hasContent) thinkingPairs += 1
   })
 
   if (pairs.length < budget.pairsMin || pairs.length > budget.pairsMax) {
@@ -339,24 +500,32 @@ export function machineCheck(draft, options) {
     issues.push({ code: 'too-short', severity: 'warn', message: `总字数 ${totalChars} 低于预算下限 ${budget.charsMin}`, pair: null })
   }
 
-  pairs.forEach((pair, index) => {
-    for (const side of ['user', 'assistant']) {
-      const text = pair[side]
-      for (const rule of FORMAT_ISSUES) {
-        if (rule.pattern.test(text)) {
-          issues.push({ code: rule.code, severity: 'error', message: `第 ${index + 1} 对 ${side}：${rule.message}`, pair: index + 1 })
-        }
+  views.forEach((view, index) => {
+    for (const rule of FORMAT_ISSUES) {
+      if (rule.pattern.test(view.user)) {
+        issues.push({ code: rule.code, severity: 'error', message: `第 ${index + 1} 对 user：${rule.message}`, pair: index + 1 })
       }
     }
+    view.texts.forEach((text, blockIndex) => {
+      const prose = maskFencedCode(text)
+      if (prose.trim().length === 0) return
+      for (const rule of FORMAT_ISSUES) {
+        if (rule.pattern.test(prose)) {
+          const where = view.canonical ? `assistant 第 ${blockIndex + 1} 个 text 块` : 'assistant'
+          issues.push({ code: rule.code, severity: 'error', message: `第 ${index + 1} 对 ${where}：${rule.message}`, pair: index + 1 })
+        }
+      }
+    })
   })
 
   if (mode === 'closed') {
-    const last = pairs[pairs.length - 1]
+    const last = views[views.length - 1]
     if (last !== undefined) {
-      if (/[？?]/.test(last.assistant)) {
+      const spoken = last.texts.map(maskFencedCode).join('\n')
+      if (/[？?]/.test(spoken)) {
         issues.push({ code: 'closed-question', severity: 'error', message: 'closed 模式末条 assistant 以问句收尾（留了等待回答的钩子）', pair: pairs.length })
       }
-      if (/(再见|拜拜|晚安|下次见|回头见)/.test(last.assistant)) {
+      if (/(再见|拜拜|晚安|下次见|回头见)/.test(spoken)) {
         issues.push({ code: 'closed-goodbye', severity: 'error', message: 'closed 模式末条 assistant 像告别/收尾', pair: pairs.length })
       }
     }
@@ -367,8 +536,8 @@ export function machineCheck(draft, options) {
 
   const forbiddenTerms = splitClauses(forbidden)
   if (forbiddenTerms.length > 0) {
-    pairs.forEach((pair, index) => {
-      const joined = `${pair.user}\n${pair.assistant}\n${typeof pair.thinking === 'string' ? pair.thinking : ''}`
+    views.forEach((view, index) => {
+      const joined = [view.user, ...view.texts, ...view.reasonings].join('\n')
       for (const term of forbiddenTerms) {
         if (charCount(term) >= 2 && joined.includes(term)) {
           issues.push({ code: 'forbidden-term', severity: 'warn', message: `第 ${index + 1} 对出现禁区词「${term}」`, pair: index + 1 })
@@ -378,11 +547,11 @@ export function machineCheck(draft, options) {
   }
 
   if (Array.isArray(samples) && samples.length > 0) {
-    pairs.forEach((pair, index) => {
+    views.forEach((view, index) => {
+      const joined = [view.user, ...view.texts, ...view.reasonings].join('\n')
       for (const sample of samples) {
         const line = sample.trim()
-        const thinking = typeof pair.thinking === 'string' ? pair.thinking : ''
-        if (charCount(line) >= 12 && (pair.assistant.includes(line) || pair.user.includes(line) || thinking.includes(line))) {
+        if (charCount(line) >= 12 && joined.includes(line)) {
           issues.push({ code: 'copied-sample', severity: 'error', message: `第 ${index + 1} 对逐字复用了卡里的示例对话`, pair: index + 1 })
         }
       }
@@ -536,22 +705,67 @@ export function resolveGenerationTarget(request, providers, models, fallback) {
 }
 
 /**
- * Validate a re-check body: the same draft plus the rules it must satisfy.
+ * Normalize one pair sent back by the editor for a pure re-check. Canonical
+ * pairs keep every block it can contain (tool-call/image records included, so
+ * a round-trip never drops them) and their original text; legacy pairs take
+ * the old trim route into canonical `{reasoning?, text}` blocks.
+ */
+function checkPair(pair, index) {
+  const where = `第 ${index + 1} 对`
+  if (!isRecord(pair)) throw new PresetError('invalid-request', `${where}不是对象`)
+  if (!Object.hasOwn(pair, 'steps')) {
+    const user = typeof pair.user === 'string' ? pair.user.trim() : ''
+    const assistant = typeof pair.assistant === 'string' ? pair.assistant.trim() : ''
+    if (user.length === 0 || assistant.length === 0) throw new PresetError('invalid-request', `${where}的 user/assistant 不能为空`)
+    const thinking = typeof pair.thinking === 'string' ? pair.thinking.trim() : ''
+    const blocks = []
+    if (thinking.length > 0) blocks.push({ type: 'reasoning', text: thinking })
+    blocks.push({ type: 'text', text: assistant })
+    return { user, userImages: [], steps: [{ blocks }] }
+  }
+  if (typeof pair.user !== 'string' || pair.user.trim().length === 0) {
+    throw new PresetError('invalid-request', `${where}的 user 不能为空`)
+  }
+  const userImages = pair.userImages === undefined ? [] : pair.userImages
+  if (!Array.isArray(userImages)) throw new PresetError('invalid-request', `${where}的 userImages 必须是数组`)
+  if (!Array.isArray(pair.steps) || pair.steps.length === 0) throw new PresetError('invalid-request', `${where}的 steps 不能为空`)
+  let hasText = false
+  const steps = pair.steps.map((step, stepIndex) => {
+    if (!isRecord(step)) throw new PresetError('invalid-request', `${where}第 ${stepIndex + 1} 步不是对象`)
+    if (!Array.isArray(step.blocks) || step.blocks.length === 0) {
+      throw new PresetError('invalid-request', `${where}第 ${stepIndex + 1} 步的 blocks 不能为空`)
+    }
+    const blocks = step.blocks.map((block, blockIndex) => {
+      if (!isRecord(block)) throw new PresetError('invalid-request', `${where}第 ${stepIndex + 1} 步第 ${blockIndex + 1} 块不是对象`)
+      if (block.type === 'reasoning' || block.type === 'text') {
+        if (typeof block.text !== 'string') throw new PresetError('invalid-request', `${where}第 ${stepIndex + 1} 步的 ${block.type} text 必须是字符串`)
+        if (block.type === 'text') {
+          if (block.text.trim().length === 0) throw new PresetError('invalid-request', `${where}第 ${stepIndex + 1} 步的 assistant text 不能为空`)
+          hasText = true
+        }
+        return { type: block.type, text: block.text }
+      }
+      if (block.type === 'image' || block.type === 'tool-call') return structuredClone(block)
+      throw new PresetError('invalid-request', `${where}第 ${stepIndex + 1} 步第 ${blockIndex + 1} 块的类型未知：${String(block.type)}`)
+    })
+    return { blocks }
+  })
+  if (!hasText) throw new PresetError('invalid-request', `${where}的 assistant text 不能为空`)
+  return { user: pair.user, userImages: structuredClone(userImages), steps }
+}
+
+/**
+ * Validate a re-check body: `{mode, budget, pairs, handoffUser, goal:{forbidden}, voice:{samples}}`.
+ * Canonical pairs (as produced by v3) and legacy `{user, assistant, thinking}`
+ * pairs are both accepted; `pairs` in the result is always canonical.
  * @param {unknown} body HTTP body of `POST /generate/check`.
- * @returns {{mode: 'closed'|'open', budget: object, pairs: {user: string, assistant: string, thinking: string}[], handoffUser: string|null, forbidden: string, samples: string[]}}
+ * @returns {{mode: 'closed'|'open', budget: object, pairs: {user: string, userImages: object[], steps: {blocks: object[]}[]}[], handoffUser: string|null, forbidden: string, samples: string[]}}
  */
 export function readCheckRequest(body) {
   if (body === null || typeof body !== 'object') throw new PresetError('invalid-request', '请求体必须是对象')
   const source = /** @type {Record<string, any>} */ (body)
   if (!Array.isArray(source.pairs) || source.pairs.length === 0) throw new PresetError('invalid-request', 'pairs 不能为空')
-  const pairs = source.pairs.map((pair, index) => {
-    if (pair === null || typeof pair !== 'object') throw new PresetError('invalid-request', `第 ${index + 1} 对不是对象`)
-    const user = typeof pair.user === 'string' ? pair.user.trim() : ''
-    const assistant = typeof pair.assistant === 'string' ? pair.assistant.trim() : ''
-    if (user.length === 0 || assistant.length === 0) throw new PresetError('invalid-request', `第 ${index + 1} 对的 user/assistant 不能为空`)
-    const thinking = typeof pair.thinking === 'string' ? pair.thinking.trim() : ''
-    return { user, assistant, thinking }
-  })
+  const pairs = source.pairs.map((pair, index) => checkPair(pair, index))
   const handoff = typeof source.handoffUser === 'string' ? source.handoffUser.trim() : ''
   if (handoff.includes('\n')) throw new PresetError('invalid-handoff', 'handoffUser 只能是单行')
   return {
@@ -569,7 +783,7 @@ export function readCheckRequest(body) {
 /**
  * Run the deterministic machine check for an already generated draft.
  * @param {unknown} body HTTP body of `POST /generate/check`.
- * @returns {{draft: {pairs: {user: string, assistant: string, thinking: string}[], handoffUser: string|null}, checks: object}}
+ * @returns {{draft: {pairs: {user: string, userImages: object[], steps: {blocks: object[]}[]}[], handoffUser: string|null}, checks: object}}
  */
 export function checkDraft(body) {
   const request = readCheckRequest(body)
@@ -584,7 +798,7 @@ export function checkDraft(body) {
 }
 
 /**
- * Turn a checked draft into a stored preset shape (still needing store.upsert).
+ * Turn a checked draft into a stored canonical preset shape (still needing store.upsert).
  * @param {object} input generation inputs and results.
  */
 export function presetFromDraft(input) {

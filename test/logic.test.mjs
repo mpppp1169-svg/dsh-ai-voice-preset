@@ -20,6 +20,15 @@ const PAIRS = [
   { user: '是不是又下雨了', assistant: '嗯，鞋都湿了。' },
 ]
 
+/** Concatenated text of one canonical pair's blocks of a given type, in order. */
+function blockTextOf(pair, type) {
+  return (pair.steps ?? [])
+    .flatMap((step) => step.blocks ?? [])
+    .filter((block) => block.type === type)
+    .map((block) => block.text)
+    .join('')
+}
+
 test('expectedSequence: current index contributes user only after the first pair', () => {
   assert.deepEqual(expectedSequence({ pairs: PAIRS, index: 0 }), [{ role: 'user', text: '你今天怎么这么晚' }])
   assert.deepEqual(expectedSequence({ pairs: PAIRS, index: 1 }), [
@@ -106,21 +115,6 @@ test('classifyRequest: a runtime reminder between an injected pair still matches
   assert.equal(classifyRequest({ pairs: PAIRS, index: 1 }, messages).verdict, 'match')
 })
 
-test('classifyRequest: a past assistant message with a reasoning block still matches on its text', () => {
-  const messages = [
-    { role: 'user', content: [{ type: 'text', text: PAIRS[0].user }] },
-    {
-      role: 'assistant',
-      content: [
-        { type: 'reasoning', text: '（他大概等急了）先别慌，就说路上雨大。' },
-        { type: 'text', text: PAIRS[0].assistant },
-      ],
-    },
-    { role: 'user', content: [{ type: 'text', text: PAIRS[1].user }] },
-  ]
-  assert.equal(classifyRequest({ pairs: PAIRS, index: 1 }, messages).verdict, 'match')
-})
-
 test('classifyRequest: a user line that looks like runtime context is not filtered away', () => {
   // Exact suffix match runs before filtering, so a user-authored reminder-shaped
   // line still counts as the expected pair and cannot be dropped.
@@ -180,9 +174,13 @@ test('classifyRequest: an unrecognized trailing user line still fails closed', (
 test('presetFromText: parses role prefixes and continuation lines', () => {
   const text = ['用户: 回来了吗', '我: 刚到楼下', '助手: 上来吧', '  门没锁'].join('\n')
   const { preset, warnings } = presetFromText(text, { name: '回家' })
+  assert.equal(preset.schemaVersion, 2)
   assert.equal(preset.pairs.length, 1)
   assert.equal(preset.pairs[0].user, '回来了吗\n刚到楼下')
-  assert.equal(preset.pairs[0].assistant, '上来吧\n门没锁')
+  assert.deepEqual(preset.pairs[0].userImages, [])
+  assert.deepEqual(preset.pairs[0].steps, [{ blocks: [{ type: 'text', text: '上来吧\n门没锁' }] }])
+  assert.equal(blockTextOf(preset.pairs[0], 'text'), '上来吧\n门没锁')
+  assert.equal(blockTextOf(preset.pairs[0], 'reasoning'), '')
   assert.equal(preset.handoffUser, null)
   assert.equal(warnings.length, 1, 'two consecutive user messages merge with a warning')
 })
@@ -201,42 +199,12 @@ test('presetFromText: drops a trailing user line with a warning', () => {
 
 test('presetFromJson: bare pair array becomes a preset', () => {
   const { preset, warnings } = presetFromJson([{ user: 'a', assistant: 'b' }])
+  assert.equal(preset.schemaVersion, 2)
   assert.equal(preset.pairs.length, 1)
   assert.equal(warnings.length, 1)
-  assert.equal(preset.pairs[0].thinking, '')
-})
-
-test('validatePreset: thinking is optional, trimmed, typed and counted toward the total limit', () => {
-  const legacy = validatePreset({ name: 'x', pairs: [{ user: 'a', assistant: 'b' }] })
-  assert.deepEqual(legacy.pairs[0], { user: 'a', assistant: 'b', thinking: '' })
-  const withThinking = validatePreset({
-    name: 'x',
-    pairs: [
-      { user: 'a', assistant: 'b', thinking: '  他来了……先别抬头。  ' },
-      { user: 'c', assistant: 'd', thinking: null },
-    ],
-  })
-  assert.equal(withThinking.pairs[0].thinking, '他来了……先别抬头。')
-  assert.equal(withThinking.pairs[1].thinking, '')
-  assert.throws(
-    () => validatePreset({ name: 'x', pairs: [{ user: 'a', assistant: 'b', thinking: 1 }] }),
-    /thinking 必须是字符串/u,
-  )
-  assert.throws(
-    () => validatePreset({ name: 'x', pairs: [{ user: 'a', assistant: 'b', thinking: '心里话' }] }, { maxChars: 4 }),
-    /超过上限/u,
-  )
-  const summary = summarize(withThinking)
-  assert.equal(summary.thinkingCount, 1)
-  assert.equal(summary.charCount, 2 + 2 + [...withThinking.pairs[0].thinking].length)
-})
-
-test('presetFromJson: a preset object keeps thinking on import', () => {
-  const { preset } = presetFromJson({
-    name: 'x',
-    pairs: [{ user: 'a', assistant: 'b', thinking: '（犹豫了一下）还是说出口吧。' }],
-  })
-  assert.equal(preset.pairs[0].thinking, '（犹豫了一下）还是说出口吧。')
+  assert.equal(blockTextOf(preset.pairs[0], 'text'), 'b')
+  assert.equal(blockTextOf(preset.pairs[0], 'reasoning'), '')
+  assert.deepEqual(preset.pairs[0].userImages, [])
 })
 
 test('validatePreset: rejects empty sides, empty pairs and oversized presets', () => {
